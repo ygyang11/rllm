@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from omegaconf import DictConfig
 
     from rllm.engine.rollout import RolloutEngine, VerlEngine
+    from rllm.sandbox.backends.docker import GatewayNetwork
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +169,8 @@ class GatewayManager:
         # renderer_family must be set explicitly (e.g. "qwen3", "glm-5").
         self.cumulative_token_mode: bool = gw_cfg.get("cumulative_token_mode", False)
         self.renderer_family: str = gw_cfg.get("renderer_family", "auto")
+        # Request headers the gateway copies into each trace's metadata, e.g. a CLI agent's call context.
+        self.trace_headers: list[str] = list(gw_cfg.get("trace_headers", None) or [])
 
         self.mode = mode
 
@@ -178,6 +181,8 @@ class GatewayManager:
         self._client: GatewayClient | None = None
         self._async_client: AsyncGatewayClient | None = None
         self._tunnel: Any = None  # CloudflaredTunnel when tunnel_backend is set
+        self._docker_network: GatewayNetwork | None = None  # set up by docker_network()
+        self._docker_network_lock = threading.Lock()
 
         # Per-mode sampling params (extracted from rollout engine in start())
         self._train_sampling_params: dict[str, Any] = {}
@@ -257,6 +262,13 @@ class GatewayManager:
                 logger.exception("Error stopping cloudflared tunnel")
             self._tunnel = None
 
+        if self._docker_network is not None:
+            try:
+                self._docker_network.close()
+            except Exception:
+                logger.exception("Error removing the gateway's Docker network")
+            self._docker_network = None
+
         if self._client is not None:
             self._client.close()
             self._client = None
@@ -277,6 +289,17 @@ class GatewayManager:
             self._server = None
 
         self._local_handler = None
+
+    def docker_network(self) -> GatewayNetwork:
+        """The internal Docker network that reaches only this gateway; set up on first use, removed by :meth:`stop`."""
+        with self._docker_network_lock:
+            if self._docker_network is None:
+                from rllm.sandbox.backends.docker import GatewayNetwork
+
+                network = GatewayNetwork(self.port)
+                network.start()
+                self._docker_network = network
+            return self._docker_network
 
     # -- Session / trace API -------------------------------------------------
 
@@ -361,6 +384,8 @@ class GatewayManager:
             cmd.append("--cumulative-token-mode")
             if self.renderer_family != "auto":
                 cmd.extend(["--renderer-family", self.renderer_family])
+        for name in self.trace_headers:
+            cmd.extend(["--trace-header", name])
 
         logger.info("Starting gateway subprocess: %s", " ".join(cmd))
         # Inherit parent's stdout/stderr so gateway logs are visible for debugging.
@@ -400,6 +425,7 @@ class GatewayManager:
             add_return_token_ids=self.add_return_token_ids,
             cumulative_token_mode=self.cumulative_token_mode,
             renderer_family=self.renderer_family,
+            trace_headers=self.trace_headers,
         )
         app = create_app(config=gw_config, local_handler=local_handler)
 

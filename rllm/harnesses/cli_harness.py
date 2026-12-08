@@ -32,11 +32,15 @@ import logging
 import shlex
 import uuid
 from abc import abstractmethod
+from typing import TYPE_CHECKING
 
 from rllm.env import env_int
 from rllm.sandbox.protocol import Sandbox
 from rllm.sandbox.sandboxed_flow import SandboxedAgentFlow
 from rllm.types import AgentConfig, Task
+
+if TYPE_CHECKING:
+    from rllm_model_gateway.models import TraceRecord
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +66,9 @@ class BaseCliHarness(SandboxedAgentFlow):
     agent_user: str | None = None
     # Path inside the sandbox where the CLI's stdout is teed.
     stdout_log_path: str = "/tmp/agent-stdout.log"
+    # Other files or directories in the sandbox worth keeping with each rollout (e.g. the CLI's
+    # session record), saved beside the stdout log when rllm.episode_logging.log_rollouts is on.
+    output_paths: tuple[str, ...] = ()
     # Per-call timeouts (seconds). Tasks may override via metadata.
     install_timeout: int = env_int("RLLM_HARNESS_INSTALL_TIMEOUT_S", 600)  # set env var: export RLLM_HARNESS_INSTALL_TIMEOUT_S=xxx
     run_timeout: int = env_int("RLLM_HARNESS_RUN_TIMEOUT_S", 1800)  # set env var: export RLLM_HARNESS_RUN_TIMEOUT_S=xxx
@@ -268,6 +275,16 @@ class BaseCliHarness(SandboxedAgentFlow):
         operators have a captured log to read for debugging — Steps are
         built from gateway traces, not from this stdout.
         """
+
+    def trace_key(self, trace: TraceRecord) -> str | None:
+        """Hook: the trajectory a gateway trace belongs to.
+
+        Default ``None`` keeps every call in one trajectory. A CLI that runs
+        sub-agents or compaction calls can tag each request (with a header
+        listed in ``rllm.gateway.trace_headers``) and map the tag to a key
+        here; the engine then splits the rollout into one trajectory per key.
+        """
+        return None
 
     # ---------------------------------------------------------------------
     # Lifecycle

@@ -1,0 +1,17 @@
+# Analyzes one task: the agent studies it in the task's own container and delivers analysis.json
+# in /output; the tests check its form.
+schema_version = "1.4"
+artifacts = ["/output"]
+
+[agent]
+timeout_sec = 1800.0
+
+[verifier]
+timeout_sec = 120.0
+
+[environment]
+build_timeout_sec = 1800.0
+cpus = 4
+memory_mb = 16384
+workdir = "/repo"
+network_mode = "public"

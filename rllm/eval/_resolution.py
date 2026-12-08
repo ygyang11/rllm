@@ -248,6 +248,18 @@ def _sandbox_resource_kwargs(task: Task, backend: str) -> dict:
     return kw
 
 
+def _allows_internet(task: Task) -> bool:
+    """Whether the task's ``[environment]`` lets the agent reach the internet.
+
+    ``network_mode = "no-network"`` forbids it; without a ``network_mode``, so
+    does the deprecated ``allow_internet = false``. Anything else allows it.
+    """
+    env = task.metadata.get("environment", {}) or {}
+    if env.get("network_mode"):
+        return env["network_mode"] != "no-network"
+    return env.get("allow_internet", True) is not False
+
+
 def _dockerfile_run_commands(task: Task) -> list[str]:
     """Return a task's ``environment/Dockerfile`` ``RUN`` shell steps (joining
     ``\\``-continuations). Non-``RUN`` directives — ``COPY``/``ADD`` etc. — are

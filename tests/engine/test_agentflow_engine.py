@@ -189,3 +189,213 @@ def test_env_flow_receives_sandbox_and_container_url():
 
     assert seen["env"] is sandbox
     assert seen["base_url"].startswith("http://host.docker.internal:9131/")
+
+
+def _tagged_trace(i: int, tag: str | None):
+    """A trace whose request carried tag in the X-Agent header (none when tag is None)."""
+    from rllm_model_gateway.models import TraceRecord
+
+    return TraceRecord(
+        trace_id=f"t{i}",
+        session_id="task:0",
+        model="m",
+        messages=[{"role": "user", "content": f"Q{i}"}],
+        response_message={"role": "assistant", "content": f"A{i}"},
+        prompt_token_ids=[1, 2, i],
+        completion_token_ids=[3, i],
+        logprobs=[-0.1, -0.2],
+        finish_reason="stop",
+        metadata={"request_headers": {"x-agent": tag}} if tag is not None else {},
+    )
+
+
+def _header_key(trace):
+    return trace.metadata.get("request_headers", {}).get("x-agent")
+
+
+def test_enrich_splits_steps_by_trace_key_in_first_seen_order():
+    from rllm.engine.agentflow_engine import enrich_episode_with_traces
+
+    tags = ["main", "main", "explore", None, "main", "explore"]
+    traces = [_tagged_trace(i, tag) for i, tag in enumerate(tags)]
+    raw = Episode(trajectories=[Trajectory(name="cli", metadata={"origin": "cli"})])
+
+    episode = enrich_episode_with_traces(raw, traces, "task:0", {}, trace_key=_header_key)
+
+    assert [t.name for t in episode.trajectories] == ["cli"] * 3
+    assert [t.metadata for t in episode.trajectories] == [
+        {"origin": "cli", "trace_key": "main"},
+        {"origin": "cli", "trace_key": "explore"},
+        {"origin": "cli", "trace_key": None},
+    ]
+    assert [[s.prompt_ids[-1] for s in t.steps] for t in episode.trajectories] == [[0, 1, 4], [2, 5], [3]]
+    assert episode.metrics["steps_collected"] == 6
+
+
+@pytest.mark.parametrize("trace_key", [None, lambda trace: "main"])
+def test_enrich_keeps_one_trajectory_without_distinct_keys(trace_key):
+    from rllm.engine.agentflow_engine import enrich_episode_with_traces
+
+    traces = [_tagged_trace(i, "main") for i in range(3)]
+    raw = Episode(trajectories=[Trajectory(name="cli")])
+
+    episode = enrich_episode_with_traces(raw, traces, "task:0", {}, trace_key=trace_key)
+
+    assert len(episode.trajectories) == 1
+    assert episode.trajectories[0].uid == raw.trajectories[0].uid
+    assert "trace_key" not in (episode.trajectories[0].metadata or {})
+    assert len(episode.trajectories[0].steps) == 3
+
+
+def test_engine_splits_by_the_flows_trace_key_and_shares_the_reward():
+    class _TaggingFlow:
+        name = "tagging"
+
+        def run(self, task, config):
+            return None
+
+        def trace_key(self, trace):
+            return _header_key(trace)
+
+    class _OneEvaluator:
+        def evaluate(self, task, episode):
+            return EvalOutput(reward=1.0, is_correct=True)
+
+    traces = [_tagged_trace(i, tag) for i, tag in enumerate(["main", "compact", "main"])]
+    engine = AgentFlowEngine(
+        agent_flow=_TaggingFlow(),
+        evaluator=_OneEvaluator(),
+        gateway=_Gateway(traces=traces),
+        model="test-model",
+        n_parallel_tasks=1,
+    )
+    task = task_from_row({"question": "q"}, "task")
+    try:
+        episode = asyncio.run(engine._run_single(task, "task:0", is_validation=False))
+    finally:
+        engine.shutdown()
+
+    assert [(t.name, t.metadata["trace_key"], len(t.steps), t.reward) for t in episode.trajectories] == [
+        ("tagging", "main", 2, 1.0),
+        ("tagging", "compact", 1, 1.0),
+    ]
+
+
+def test_rollout_logger_brackets_the_agent_and_the_evaluator(tmp_path):
+    """Snapshot after setup, agent files before the evaluator, verifier output and summary after."""
+    from rllm.engine.agentflow_engine import TaskContext
+    from rllm.sandbox.sandboxed_flow import SandboxedAgentFlow
+
+    events = []
+
+    class _RolloutLogger:
+        def rollout_dir(self, uid, step, mode, epoch):
+            return tmp_path / f"{mode}_{step}_{epoch}" / uid
+
+        def begin(self, sandbox, task, dest):
+            events.append(("begin", task.metadata["workdir"], dest.relative_to(tmp_path).as_posix()))
+
+        def save_agent(self, sandbox, task, paths, dest):
+            events.append(("save_agent", task.metadata["workdir"], tuple(paths)))
+
+        def finish(self, sandbox, episode, task, dest, step, mode, epoch):
+            events.append(("finish", step, mode, "time/evaluator_s" in episode.metrics))
+
+    class _Flow(SandboxedAgentFlow):
+        stdout_log_path = "/tmp/out.log"
+        output_paths = ("/root/record.jsonl",)
+
+        def run(self, task, config, *, env):
+            events.append(("agent",))
+
+    class _RecordingEvaluator:
+        def evaluate(self, task, episode):
+            events.append(("evaluate",))
+            return EvalOutput(reward=1.0, is_correct=True)
+
+    class _Hooks:
+        def setup(self, task, agent_flow, uid):
+            return TaskContext(evaluator=_RecordingEvaluator(), env=object(), env_backend="local")
+
+    engine = AgentFlowEngine(agent_flow=_Flow(), evaluator=None, gateway=_Gateway(), model="m", n_parallel_tasks=1, hooks=_Hooks(), rollout_logger=_RolloutLogger())
+    engine.set_training_step(7, mode="train", epoch=0)
+    task = task_from_row({"question": "q", "workdir": "/repo"}, "task")
+    try:
+        asyncio.run(engine._run_single(task, "task:0", is_validation=True))
+    finally:
+        engine.shutdown()
+
+    assert events == [
+        ("begin", "/repo", "train_7_0/task:0"),
+        ("agent",),
+        ("save_agent", "/repo", ("/tmp/out.log", "/root/record.jsonl")),
+        ("evaluate",),
+        ("finish", 7, "train", True),
+    ]
+
+
+@pytest.mark.parametrize(
+    "environment, allowed",
+    [
+        (None, True),
+        ({"network_mode": "public"}, True),
+        ({"network_mode": "no-network"}, False),
+        ({"allow_internet": False}, False),
+        ({"network_mode": "public", "allow_internet": False}, True),  # network_mode wins
+        ({"network_mode": "allowlist"}, True),
+    ],
+)
+def test_allows_internet_reads_the_tasks_environment(environment, allowed):
+    from rllm.eval._resolution import _allows_internet
+    from rllm.types import Task
+
+    metadata = {} if environment is None else {"environment": environment}
+    assert _allows_internet(Task(id="t", instruction="", metadata=metadata)) is allowed
+
+
+@pytest.mark.parametrize(
+    "environment, backend, isolated",
+    [
+        ({"network_mode": "no-network"}, "docker", True),
+        (None, "docker", False),
+        ({"network_mode": "no-network"}, "modal", False),
+    ],
+)
+def test_docker_sandbox_of_a_no_network_task_is_isolated_before_the_agent_runs(environment, backend, isolated):
+    from rllm.engine.agentflow_engine import TaskContext
+    from rllm.sandbox.backends.docker import GatewayNetwork
+    from rllm.sandbox.sandboxed_flow import SandboxedAgentFlow
+
+    class _Sandbox:
+        network = None
+
+        def isolate(self, network):
+            self.network = network
+
+    class _NetworkGateway(_Gateway):
+        def docker_network(self):
+            return GatewayNetwork(9090)
+
+    sandbox, seen = _Sandbox(), {}
+
+    class _Flow(SandboxedAgentFlow):
+        llm_inside_env = True
+
+        def run(self, task, config, *, env):
+            seen["network"] = env.network
+            seen["base_url"] = config.base_url
+
+    class _Hooks:
+        def setup(self, task, agent_flow, uid):
+            return TaskContext(evaluator=_Evaluator(), env=sandbox, env_backend=backend)
+
+    engine = AgentFlowEngine(agent_flow=_Flow(), evaluator=None, gateway=_NetworkGateway(), model="m", n_parallel_tasks=1, hooks=_Hooks())
+    row = {"question": "q"} if environment is None else {"question": "q", "environment": environment}
+    try:
+        asyncio.run(engine._run_single(task_from_row(row, "task"), "task:0", is_validation=True))
+    finally:
+        engine.shutdown()
+
+    assert seen["network"] == ("rllm-gateway-9090" if isolated else None)
+    # Only the relay is reachable once isolated, whatever host the gateway advertises.
+    assert seen["base_url"] == ("http://host.docker.internal:9090/sessions/task:0/v1" if isolated else "http://gateway/task:0")

@@ -124,6 +124,7 @@ workdir = "/workspace"
 build_timeout_sec = 1800
 memory = "4 GiB"
 cpu = 2
+network_mode = "no-network"           # Optional: the agent reaches only the model gateway
 
 setup_commands = [
   "pip install -e .",
@@ -151,6 +152,10 @@ The loader fills in declarations the task makes implicitly:
 - The `--sandbox-backend` flag overrides `dataset.toml`'s `default_sandbox`, which overrides the harness class default.
 
 Explicit values in `task.toml` always win.
+
+### Network
+
+`network_mode = "no-network"` (or the older `allow_internet = false`) cuts the agent off from the internet on the `docker` backend. The sandbox is set up and the harness installed as usual; then, before the agent starts, the container moves onto an internal Docker network whose only way out is a relay to the model gateway, and it stays there through verification. Other modes, and other backends, are left as they are.
 
 ## Verifier resolution
 

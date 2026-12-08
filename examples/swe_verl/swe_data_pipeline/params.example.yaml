@@ -1,0 +1,55 @@
+# swe_data_pipeline parameters: what each stage produces.
+# Copy this file to <data>/params.yaml and change what you need; an entry left out takes the
+# value shown. Ranges are [low, high] and months "YYYY-MM", both ends inclusive; null leaves an
+# end open. A stage's limit caps the tasks it takes per round; null for no cap.
+
+# --- Collect ---
+#   language      a supported language: python
+#   licenses      GitHub license keywords, such as SPDX ids
+#   stars, repo_created, repo_pushed
+#                 the repositories searched
+#   pr_merged     when the PRs were merged
+#   files, lines  source files a PR changes and lines changed in them, apart for code and tests
+#   issue_chars   length of the issue's title and body
+#   per_repo      newest candidates per repository and round; the rest wait for a later round
+#   repos         [owner/name, ...] to use instead of the search
+collect:
+  language: python
+  licenses: [MIT, Apache-2.0, BSD-3-Clause, BSD-2-Clause, ISC]
+  stars: [100, null]
+  repo_created: [null, null]
+  repo_pushed: [2025-06, null]
+  pr_merged: [2024-07, 2026-07]
+  files: {code: [1, 15], test: [1, 10]}
+  lines: {code: [10, 500], test: [1, 1000]}
+  issue_chars: [100, 8000]
+  per_repo: 50
+  repos: null
+  limit: null
+
+# --- Build, judge, review ---
+# A stage turned off is skipped, and the next reads the nearest stage before it that is on.
+build:
+  limit: null
+
+judge:
+  enabled: true
+  concurrency: 16                     # model calls at once
+  limit: null
+
+review:
+  enabled: true
+  limit: null
+
+# --- Analysis ---
+#   extra_requirements  [{name, text}, ...]: questions answered yes or no for each task;
+#                       export --extra <name> keeps those answered yes
+#   long_horizon        the tasks kept: how many types of change, and the difficulty bucket
+#                       (<15m, 15m-1h, 1h-4h, >4h); null keeps every task, labeled
+analysis:
+  enabled: true
+  extra_requirements: []
+  long_horizon:
+    types: [3, null]
+    difficulty: [1h-4h, null]
+  limit: null

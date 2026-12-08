@@ -43,7 +43,7 @@ from rllm.trainer.buffer import TrajectoryGroupBuffer
 from rllm.trainer.metrics_aggregator import MetricsAggregator
 from rllm.trainer.sync_coordinator import SyncCoordinator, SyncCoordinatorConfig
 from rllm.types import Episode, TrajectoryGroup
-from rllm.utils import EpisodeLogger, Tracking, extract_source_metadata
+from rllm.utils import EpisodeLogger, RolloutLogger, Tracking, extract_source_metadata
 from rllm.workflows.store import Store
 from rllm.workflows.workflow import TerminationReason, Workflow
 
@@ -240,6 +240,7 @@ class UnifiedTrainer:
                 retry_limit=self.rllm_config.workflow.retry_limit,
                 raise_on_error=self.rllm_config.workflow.get("raise_on_error", True),
                 episode_logger=self.episode_logger,
+                rollout_logger=self.rollout_logger,
                 train_sampling_params=training_sampling_params,
                 val_sampling_params=val_sampling_params,
                 hooks=hooks,
@@ -352,15 +353,19 @@ class UnifiedTrainer:
         )
 
     def _setup_logging(self):
-        """Setup up both the tracking and episode logging."""
+        """Setup up the tracking, episode logging and rollout logging."""
+        episode_log_dir = self.rllm_config.episode_logging.get(
+            "episode_log_dir",
+            f"logs/{self.rllm_config.trainer.project_name}/{self.rllm_config.trainer.experiment_name}",
+        )
         # create episode logger if enabled in config
         self.episode_logger = None
         if self.rllm_config.episode_logging.get("log_episodes", False):
-            episode_log_dir = self.rllm_config.episode_logging.get(
-                "episode_log_dir",
-                f"logs/{self.rllm_config.trainer.project_name}/{self.rllm_config.trainer.experiment_name}",
-            )
             self.episode_logger = EpisodeLogger(base_dir=episode_log_dir, subdirectory="episodes")
+        # create rollout logger if enabled in config
+        self.rollout_logger = None
+        if self.rllm_config.episode_logging.get("log_rollouts", False):
+            self.rollout_logger = RolloutLogger(base_dir=episode_log_dir, subdirectory="rollouts")
 
         source_metadata = extract_source_metadata(
             workflow_class=self.workflow_class,

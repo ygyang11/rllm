@@ -9,6 +9,73 @@ import tarfile
 
 logger = logging.getLogger(__name__)
 
+# The relay between a gateway network and the host: socat, pinned by digest.
+_RELAY_IMAGE = "alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e"
+# Where in-container clients reach the gateway (see rllm.gateway.manager.container_reachable_url).
+_GATEWAY_HOST = "host.docker.internal"
+
+
+class GatewayNetwork:
+    """An internal Docker network whose only way out is a relay to the gateway's port on the host.
+
+    The relay answers on the network to ``host.docker.internal``, so a container
+    moved onto it alone (:meth:`DockerSandbox.isolate`) still reaches the gateway
+    at its usual address, and nothing else. Both are named after the port: ones
+    left by a run that never reached :meth:`close` are taken over by :meth:`start`.
+    """
+
+    def __init__(self, port: int) -> None:
+        self.port = port
+        self.name = f"rllm-gateway-{port}"
+        self._relay_name = f"{self.name}-relay"
+
+    @property
+    def url(self) -> str:
+        """The gateway's address for a container on this network: the relay's alias and the gateway's port."""
+        return f"http://{_GATEWAY_HOST}:{self.port}"
+
+    def start(self) -> None:
+        """Create the network, or reuse one left over, and a fresh relay on it."""
+        import docker
+        from docker.errors import NotFound
+
+        client = docker.from_env()
+        try:
+            network = client.networks.get(self.name)
+        except NotFound:
+            network = client.networks.create(self.name, internal=True)
+        try:
+            client.containers.get(self._relay_name).remove(force=True)
+        except NotFound:
+            pass
+        relay = client.containers.run(
+            _RELAY_IMAGE,
+            command=[f"TCP-LISTEN:{self.port},fork,reuseaddr", f"TCP:{_GATEWAY_HOST}:{self.port}"],
+            name=self._relay_name,
+            detach=True,
+            # Resolves to the host on Linux as well; the gateway listens on all interfaces.
+            extra_hosts={_GATEWAY_HOST: "host-gateway"},
+        )
+        network.connect(relay, aliases=[_GATEWAY_HOST])
+        logger.info("Gateway network %s up: only port %d on the host is reachable", self.name, self.port)
+
+    def close(self) -> None:
+        """Remove the relay, then the network. Sandboxes still on it must be closed first."""
+        import docker
+        from docker.errors import APIError, NotFound
+
+        client = docker.from_env()
+        try:
+            client.containers.get(self._relay_name).remove(force=True)
+        except NotFound:
+            pass
+        try:
+            client.networks.get(self.name).remove()
+        except NotFound:
+            pass
+        except APIError as e:
+            logger.warning("Could not remove gateway network %s: %s", self.name, e)
+
 
 class DockerSandbox:
     """Sandbox implementation using Docker containers.
@@ -98,6 +165,15 @@ class DockerSandbox:
             tar.add(local_path, arcname=remote_name)
         tar_stream.seek(0)
         self._container.put_archive(remote_parent, tar_stream)
+
+    def isolate(self, network: str) -> None:
+        """Move the container onto ``network`` alone, leaving every network it was on."""
+        self._client.networks.get(network).connect(self._container)
+        self._container.reload()
+        for name in self._container.attrs["NetworkSettings"]["Networks"]:
+            if name != network:
+                self._client.networks.get(name).disconnect(self._container)
+        logger.info("DockerSandbox %s moved onto network %s", self.name, network)
 
     def is_alive(self) -> bool:
         """Refresh container state from the Docker daemon and check it is running."""

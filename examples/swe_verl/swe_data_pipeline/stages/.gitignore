@@ -1,0 +1,2 @@
+# The build stage, which the repository-wide build/ rule would otherwise ignore.
+!build/

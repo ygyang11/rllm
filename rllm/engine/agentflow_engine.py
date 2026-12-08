@@ -33,6 +33,7 @@ from tqdm import tqdm
 
 from rllm.data.utils import task_from_row
 from rllm.engine.trace_converter import compute_step_metrics, trace_record_to_step
+from rllm.eval._resolution import _allows_internet
 from rllm.eval.types import EvalOutput
 from rllm.gateway.manager import container_reachable_url
 from rllm.types import AgentConfig, Episode, Step, Task, Trajectory, flow_accepts_env, run_agent_flow
@@ -40,11 +41,15 @@ from rllm.utils import colorful_print
 from rllm.workflows.workflow import TerminationReason
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
     from rllm_model_gateway.models import TraceRecord
 
     from rllm.gateway.manager import GatewayManager
     from rllm.types import AgentFlow, Evaluator
     from rllm.utils.episode_logger import EpisodeLogger
+    from rllm.utils.rollout_logger import RolloutLogger
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +111,7 @@ def enrich_episode_with_traces(
     task: dict,
     *,
     strict: bool = True,
+    trace_key: Callable[[TraceRecord], str | None] | None = None,
 ) -> Episode:
     """Merge gateway traces into agent's lightweight Episode.
 
@@ -126,6 +132,10 @@ def enrich_episode_with_traces(
     LiteLLM proxy or OpenAI/Anthropic directly): empty token IDs are OK —
     the evaluator reads ``model_response`` / ``chat_completions``, which are
     populated regardless of token-ID availability.
+
+    ``trace_key`` (a harness's :meth:`trace_key`) splits a trajectory without
+    agent steps into one trajectory per key, in order of first appearance; each
+    keeps the original name and records its key in ``metadata["trace_key"]``.
     """
     if not traces:
         logger.warning("[%s] No traces found — returning episode without token data", uid)
@@ -206,8 +216,16 @@ def enrich_episode_with_traces(
             # No agent steps — assign all remaining traces to this trajectory
             # (common for single-trajectory agents that don't populate steps)
             remaining = training_steps[trace_idx:]
+            steps_by_key: dict[str | None, list[Step]] = {}
+            if trace_key is not None:
+                for step, trace in zip(remaining, traces[trace_idx:], strict=False):
+                    steps_by_key.setdefault(trace_key(trace), []).append(step)
             trace_idx += len(remaining)
             traj_steps = remaining
+            if len(steps_by_key) > 1:
+                for key, steps in steps_by_key.items():
+                    enriched_trajectories.append(Trajectory(name=traj.name, task=traj.task or task, steps=steps, reward=traj.reward, metadata={**(traj.metadata or {}), "trace_key": key}))
+                continue
 
         enriched_trajectories.append(
             Trajectory(
@@ -347,6 +365,7 @@ class AgentFlowEngine:
         retry_limit: int = 3,
         raise_on_error: bool = True,
         episode_logger: EpisodeLogger | None = None,
+        rollout_logger: RolloutLogger | None = None,
         hooks: TaskHooks | None = None,
         train_sampling_params: dict | None = None,
         val_sampling_params: dict | None = None,
@@ -369,6 +388,7 @@ class AgentFlowEngine:
         self.retry_limit = retry_limit
         self.raise_on_error = raise_on_error
         self.episode_logger = episode_logger
+        self.rollout_logger = rollout_logger
         self.hooks = hooks
         self.train_sampling_params = train_sampling_params
         self.val_sampling_params = val_sampling_params
@@ -535,17 +555,26 @@ class AgentFlowEngine:
         timings: dict[str, float] = {}
         rollout_start = time.perf_counter()
         result_holder: dict[str, Episode] = {}
+        # Taken at the start: the trainer may move to the next step before the rollout ends.
+        step, mode, epoch = self.current_step, self.current_mode, self.current_epoch
+        rollout_dir = self.rollout_logger.rollout_dir(uid, step, mode, epoch) if self.rollout_logger is not None else None
 
         raw_episode, ctx = await self._run_flow_only(
             task_obj=task_obj,
             uid=uid,
             is_validation=is_validation,
+            rollout_dir=rollout_dir,
             _timings=timings,
         )
         try:
             t = time.perf_counter()
             traces = await self.gateway.aget_traces(uid)
             timings["time/traces_s"] = time.perf_counter() - t
+
+            # The agent's files and workdir diff, before the verifier touches the workdir.
+            if rollout_dir is not None and ctx.env is not None:
+                paths = [getattr(self.agent_flow, "stdout_log_path", None), *getattr(self.agent_flow, "output_paths", ())]
+                await loop.run_in_executor(self.executor, self.rollout_logger.save_agent, ctx.env, task_obj, paths, rollout_dir)
 
             enriched = await self._finish_episode(
                 raw_episode=raw_episode,
@@ -557,6 +586,8 @@ class AgentFlowEngine:
                 _timings=timings,
             )
             enriched.metrics.update(timings)
+            if rollout_dir is not None and ctx.env is not None:
+                await loop.run_in_executor(self.executor, self.rollout_logger.finish, ctx.env, enriched, task_obj, rollout_dir, step, mode, epoch)
             result_holder["episode"] = enriched
             return enriched
         finally:
@@ -577,9 +608,13 @@ class AgentFlowEngine:
         task_obj: Task,
         uid: str,
         is_validation: bool = False,
+        rollout_dir: Path | None = None,
         _timings: dict[str, float] | None = None,
     ) -> tuple[Episode, TaskContext]:
         """Run hook setup + the agent flow. Returns ``(raw_episode, ctx)``.
+
+        In between, isolates a no-internet task's docker sandbox and, given
+        ``rollout_dir``, snapshots the workdir for the rollout logger.
 
         On flow failure, tears down ``ctx`` and re-raises. On success, the
         caller owns ``ctx.run_teardown()``. Records ``time/setup_s`` and
@@ -606,6 +641,16 @@ class AgentFlowEngine:
                     f"{type(self.agent_flow).__name__} needs a sandbox but hooks {type(self.hooks).__name__} provisioned none — pass hooks=SandboxTaskHooks(...) or run via AgentTrainer / run_dataset."
                 )
 
+            # Setup (environment, CLI install) is done: a docker sandbox of a task that allows no
+            # internet now moves onto a network that reaches only the gateway.
+            network = None
+            if ctx.env_backend == "docker" and not _allows_internet(task_obj):
+                network = await loop.run_in_executor(self.executor, self.gateway.docker_network)
+                await loop.run_in_executor(self.executor, ctx.env.isolate, network.name)
+
+            if rollout_dir is not None and ctx.env is not None:
+                await loop.run_in_executor(self.executor, self.rollout_logger.begin, ctx.env, task_obj, rollout_dir)
+
             # Attach resolved sampling params to the session so the gateway
             # enforces them on every LLM call; skip when there are none.
             session_sampling_params = (self.val_sampling_params if is_validation else self.train_sampling_params) or None
@@ -621,6 +666,9 @@ class AgentFlowEngine:
             session_url = self.gateway.get_session_url(uid, public=llm_inside_env)
             if llm_inside_env and ctx.env is not None:
                 session_url = container_reachable_url(session_url, ctx.env_backend)
+            if llm_inside_env and network is not None:
+                # An isolated sandbox reaches the gateway only through the relay, not at the gateway's own host.
+                session_url = f"{network.url}/sessions/{uid}/v1"
 
             config = AgentConfig(
                 base_url=session_url,
@@ -670,6 +718,7 @@ class AgentFlowEngine:
             uid,
             task_obj.metadata,
             strict=not is_validation,
+            trace_key=getattr(self.agent_flow, "trace_key", None),
         )
 
         # The hook-resolved evaluator always receives the Task (legacy

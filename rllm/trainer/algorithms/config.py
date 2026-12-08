@@ -201,8 +201,9 @@ class RejectionSamplingConfig:
     # For "episode" mode (verl compatibility): minimum number of tasks with partial solves before proceeding
     min_partial_solve_tasks: int = 1
 
-    # Filter out episode groups where all rollouts have the same is_correct (no gradient signal).
-    # Applied at the accumulator level in async training, before groups enter the buffer.
+    # Drop trajectory groups whose rewards are all equal (no gradient signal under a mean baseline).
+    # Applied by the rejection-sampling step in sync training, and at the accumulator level in async
+    # training, before groups enter the buffer.
     filter_uniform_groups: bool = False
 
     @classmethod
@@ -293,7 +294,7 @@ class AlgorithmConfig:
     kl_beta: float = 0.0
     eps_clip: float = 0.2
     eps_clip_high: float | None = None
-    loss_agg_mode: Literal["token-mean", "seq-mean-token-sum", "seq-mean-token-mean", None] = None
+    loss_agg_mode: Literal["token-mean", "seq-mean-token-sum", "seq-mean-token-mean", "rollout-mean", None] = None
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
     router_replay: Literal["disabled", "R2", "R3"] = "disabled"
 
