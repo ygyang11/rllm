@@ -1,5 +1,39 @@
 <div align="center">
 
+<img src="docs/logo/arktor-rllm.png" alt="Arktor × rLLM" width="100%">
+
+<h3>Agentic RL for Software Engineering Agents in Arktor</h3>
+
+[![Arktor](https://img.shields.io/badge/Arktor-D97932?style=for-the-badge)](https://github.com/ygyang11/Arktor)
+[![Arktor-Bench](https://img.shields.io/badge/Arktor--Bench-2A9D8F?style=for-the-badge)](https://github.com/ygyang11/Arktor-Bench-SelfEvolution)
+[![rLLM](https://img.shields.io/badge/rLLM-3372B5?style=for-the-badge)](https://github.com/rllm-org/rllm)
+
+</div>
+
+This fork builds a complete agentic RL setup for software engineering agents on top of rLLM, with Arktor as the agent harness.
+
+## Tasks and training
+
+Built for this fork in [swe_verl](examples/swe_verl):
+
+- **Task pipeline.** [swe_data_pipeline](examples/swe_verl/swe_data_pipeline) builds verifiable long-horizon tasks from merged GitHub pull requests, with agents building, reviewing and analyzing every task.
+- **Training recipe.** [train.sh](examples/swe_verl/train.sh) trains the agent in Arktor with GRPO adapted to long-horizon rollouts, rewarding passing tests and penalizing tool call errors.
+
+## Changes to rLLM
+
+- **Arktor harness.** Train and evaluate agents in Arktor ([#1000](https://github.com/rllm-org/rllm/pull/1000)).
+- **Per-agent trajectories.** Calls from the main agent, its sub-agents and context compaction become separate trajectories ([#997](https://github.com/rllm-org/rllm/pull/997)).
+- **Rollout-mean loss aggregation.** Every rollout weighs the same in the loss, however many training rows it spans ([#999](https://github.com/rllm-org/rllm/pull/999)).
+- **Zero-variance filtering in synchronous training.** Groups without reward variance are dropped in synchronous training ([#998](https://github.com/rllm-org/rllm/pull/998)).
+
+<br>
+
+---
+
+<br>
+
+<div align="center">
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/logo/rllm-github-logo-dark.png">
   <img src="docs/logo/rllm-github-logo-light.png" alt="rLLM" width="360">
